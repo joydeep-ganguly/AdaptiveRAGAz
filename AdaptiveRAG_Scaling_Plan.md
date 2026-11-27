@@ -46,7 +46,16 @@ Show how the agent is scaled for many concurrent users, and keep the scaling par
 | 8 | Postgres support; `docker-compose.scale.yml` (API, Redis, workers, Postgres) | Not started |
 | 9 | Load tests (stubbed LLM/search first, then a small real-services run); results table | Not started |
 | 10 | Architecture doc with diagram and "how this scales to 100,000 concurrent users" | Not started |
+| Add-on A | Crash-safe queue: processing list with a visibility timeout, so a job is not lost if a worker dies mid-job (do after Step 10) | Planned |
 | Optional | SSE results; Container Apps with KEDA on queue depth; ~30-question evaluation set | Not started |
+
+### Add-on A (planned, after Step 10): crash-safe queue
+
+Why: Redis persistence (AOF plus a volume, set up in Step 8) protects a queued job from a Redis restart. It does not protect a job a worker has already taken off the queue. A worker takes a job with BRPOP, which removes it from the list. If that worker crashes mid-job, the job is lost and its status stays "running".
+
+Fix: move the job id to a "processing" list when a worker takes it (an atomic move, not BRPOP alone), and record when it was taken. The worker removes the id from the processing list when the job finishes. A reaper (in each worker, on a timer) puts back any id that has been in the processing list longer than a visibility timeout (longer than the slowest normal job; about 300 s would fit the 35 s to 80 s measured so far). A job that is put back too often is marked failed instead of retried for ever.
+
+Things to cover when it is built: a job that was only slow, not dead, could run twice (the per-conversation race below applies, and the reply could be saved twice), so the worker must check the job status before starting and the status update must be safe to repeat; tests with fake Redis for a crashed worker; a real check by stopping a worker with a job in hand.
 
 ### Step 2 detail
 
@@ -254,3 +263,4 @@ The API side showed `accepted` rising from 10 to 11 and `queue_depth` back at 0.
 | 26 Nov 2026 | Step 6 done: retry layer for the scale profile (jittered backoff; embeddings wrapper; jittered Azure Search policy; Gemini attempt count from settings; Foundry web search deliberately not retried); suite 401 passed; embeddings retry checked against the real model with simulated 503 errors; a normal question still succeeds end to end |
 | 27 Nov 2026 | Step 7a done: `/metrics` on the API with queue depth and cache hits/misses read from Redis; suite 408 passed |
 | 27 Nov 2026 | Step 7b done: submit outcomes counted; worker records queue wait, duration, tokens, model calls, jobs in progress and outcome, and serves `/metrics` on port 9100; suite 422 passed; real check matches the unit tests (10 accepted and 5 rate-limited in a burst of 15; one real job: 23,912 tokens, 7 calls, 35.2 s). Step 7 complete |
+| 27 Nov 2026 | Add-on A (crash-safe queue with a visibility timeout) recorded as a planned step after Step 10, at the user's request |
