@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator
 
 # This file lives at backend/app/config.py, so two parents up is backend/ —
 # the root every relative storage path in .env is resolved against.
@@ -52,6 +53,18 @@ class Settings(BaseSettings):
     rag_data_dir: str = "data/rag_data"
     debug_logs_dir: str = "storage/debug_logs"
     media_dir: str = "storage/media"
+
+    # ------------------------------------------------------------------ #
+    # Database. Blank = the SQLite files above (the small setup). For the scale
+    # profile set a Postgres URL, for example
+    #   postgresql+psycopg://user:password@host:5432/dbname
+    # (plain postgresql:// is accepted too). The same database then holds the app
+    # tables (users, conversations, messages) and the LangGraph checkpoints, so
+    # several API and worker processes can share it.
+    # ------------------------------------------------------------------ #
+    database_url: str | None = None
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
 
     # ------------------------------------------------------------------ #
     # Azure Blob Storage — code-execution datasets.
@@ -168,11 +181,31 @@ class Settings(BaseSettings):
     def resolved_media_dir(self) -> Path:
         return (BASE_DIR / self.media_dir).resolve()
 
+    @field_validator("database_url")
+    @classmethod
+    def _use_the_psycopg_driver(cls, value: str | None) -> str | None:
+        # A blank DATABASE_URL means "not set". SQLAlchemy would pick the psycopg2
+        # driver for a plain postgresql:// URL, so name the psycopg 3 driver.
+        if not value:
+            return None
+        if value.startswith("postgresql://"):
+            return value.replace("postgresql://", "postgresql+psycopg://", 1)
+        return value
+
+    @property
+    def uses_postgres(self) -> bool:
+        return bool(self.database_url) and self.database_url.startswith("postgresql")
+
+    @property
+    def postgres_dsn(self) -> str:
+        """The same database in the plain form that psycopg and LangGraph expect."""
+        return self.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+
     @property
     def sqlalchemy_database_url(self) -> str:
         """Used by backend/app/db/session.py to open the users/conversations DB."""
-        return f"sqlite:///{self.resolved_app_db_path}"
-
+        return self.database_url or f"sqlite:///{self.resolved_app_db_path}"
+    
     def ensure_storage_dirs(self) -> None:
         """Create any storage directories that don't exist yet. Call once at app startup."""
         for path in (
