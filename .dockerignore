@@ -1,0 +1,9 @@
+# Send nothing to the image build except what the Dockerfile copies.
+*
+!backend/app
+!backend/requirements/container.txt
+!scripts/seed_admin_user.py
+
+# Even inside the folders above, never send these.
+**/__pycache__
+**/*.pyc
