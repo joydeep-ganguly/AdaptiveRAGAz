@@ -239,6 +239,33 @@ pytest
 Nothing in the suite touches live Gemini/E2B/DuckDuckGo/Azure/Foundry APIs or your real
 database/data folders — safe to run anytime.
 
+## Scale profile (optional)
+
+The setup above is unchanged: SQLite, no Redis, answers returned directly. For many
+concurrent users there is an optional **scale profile**. Questions are queued in Redis
+and answered by separate worker processes, with per-user rate limits, token budgets,
+caching, retries and Prometheus metrics, and Postgres in place of SQLite. It is off by
+default and switched on with `SCALING_ENABLED=true`. The design, the measurements and the
+known limits are in `AdaptiveRAG_Scaling_Plan.md`.
+
+To run it with Docker Desktop, from the repository root (`backend/.env` must hold valid
+`GOOGLE_API_KEY`, `E2B_API_KEY` and `JWT_SECRET_KEY`):
+
+```bash
+docker compose -f docker-compose.scale.yml up -d --build --scale worker=3
+docker compose -f docker-compose.scale.yml run --rm api python /srv/scripts/seed_admin_user.py   # first run only
+```
+
+No Azure sign-in is needed: retrieval uses the local Chroma index and web search uses
+DuckDuckGo, while Gemini calls are real. The code-execution agent needs Azure Blob and is
+not available in this stack. Open http://localhost:8000/docs. Submit a question with
+`POST /chat/{conversation_id}/jobs` (it returns a job id) and poll
+`GET /chat/jobs/{job_id}` for the answer; metrics are at `/metrics`. The Streamlit
+frontend still uses the direct endpoint and does not use the workers.
+
+Stop with `docker compose -f docker-compose.scale.yml down` (add `-v` to delete the
+stored data as well).
+
 ## Further reading
 
 - `AdaptiveRAG_Implementation_Plan.md` — the original notebook-to-service
@@ -260,3 +287,6 @@ database/data folders — safe to run anytime.
 - `AdaptiveRAG_Azure_SubPlan4_RAG_AISearch.md` — indexing the RAG filing PDFs with Azure AI Search
   (Document Intelligence and Gemini embeddings through an Azure Function) and reading chat retrieval from
   the index, with Chroma kept as a switchable fallback: design, decisions, steps and progress log.
+- `AdaptiveRAG_Scaling_Plan.md` — the optional scale profile: queue and workers, rate
+  limits, token budgets, caching, retries, metrics, Postgres and the container setup:
+  design, decisions, measurements, known limits and progress log.
