@@ -43,7 +43,7 @@ Show how the agent is scaled for many concurrent users, and keep the scaling par
 | 5 | Token budgets per request and per user; cap on the grade/rewrite loop | Done |
 | 6 | Retries with exponential backoff and jitter on model and search calls | Done |
 | 7 | Observability: latency, queue depth, 429 rate, tokens per request | Done |
-| 8 | Postgres support; `docker-compose.scale.yml` (API, Redis, workers, Postgres) | Not started |
+| 8 | Postgres support; lean container image; `docker-compose.scale.yml` (API, Redis, workers, Postgres) | Done |
 | 9 | Load tests (stubbed LLM/search first, then a small real-services run); results table | Not started |
 | 10 | Architecture doc with diagram and "how this scales to 100,000 concurrent users" | Not started |
 | Add-on A | Crash-safe queue: processing list with a visibility timeout, so a job is not lost if a worker dies mid-job (do after Step 10) | Planned |
@@ -71,7 +71,7 @@ Design notes for Step 2:
 - Submit: `POST /chat/{conversation_id}/jobs` checks ownership, enqueues, returns `202` with `job_id`.
 - Poll: `GET /chat/jobs/{job_id}` returns `queued | running | succeeded | failed` and the answer; only the owner can read a job.
 - Jobs are Redis hashes with an expiry; the queue is a Redis list.
-- One worker only until Step 8 (SQLite cannot handle several writer processes).
+- One worker only until Step 8 (SQLite cannot handle several writer processes). Lifted in Step 8: with Postgres several workers run at once.
 - Test note: this FastAPI version lists included routers as wrapper objects on `app.routes`, so route checks use `app.openapi()["paths"]`.
 - Known gap to address and document: two jobs on the same conversation at once would race on the same LangGraph thread; needs a per-conversation lock.
 - Known gap to document: a job being worked on is lost if the worker dies mid-job; a processing list with a visibility timeout is the production answer.
@@ -167,12 +167,44 @@ Known limits of this design:
 - Two workers on one machine cannot both use port 9100; the second logs a warning and runs without metrics. In containers each worker has its own network, so this does not arise.
 - Retry counts and Foundry web-search tokens are not exported.
 
+### Step 8 detail
+
+| Sub-step | What | Files | Status |
+|---|---|---|---|
+| 8a | Postgres-capable data layer: `DATABASE_URL` (blank = SQLite, plain `postgresql://` accepted); one database holds the app tables and the LangGraph checkpoints; the checkpoint tables are created once by `init_db`; Postgres packages imported only when used; 10 new unit tests; real check with two local workers on Postgres | `app/config.py`, `app/db/session.py`, `app/db/init_db.py`, `app/agent/checkpointer.py`, `requirements/scaling.txt`, `.env.example`, `tests/unit/test_database_config.py`, `test_checkpointer_selection.py` | Done |
+| 8b | Lean backend image: Python 3.13 slim, no docling (so no torch), packages pinned to the tested versions, runs as a non-root user; `.dockerignore` sends only what the image needs | `backend/Dockerfile`, `backend/requirements/container.txt`, `.dockerignore` | Done |
+| 8c | `docker-compose.scale.yml`: Redis (AOF persistence in a volume), Postgres, a one-time `init` job, the API, and workers scaled with `--scale worker=3`; health checks and start order; Azure-free (Chroma retrieval, DuckDuckGo web search, employees database mounted read-only) | `docker-compose.scale.yml` | Done |
+
+Design notes for Step 8:
+- Same image for the API, the workers and the init job; only the command differs (`uvicorn`, `python -m app.scaling.worker`, `python -m app.db.init_db`).
+- The plain profile is unchanged: with `DATABASE_URL` blank everything still uses SQLite and the Postgres packages are never imported.
+- Checkpoint tables are created by `init_db`, once, so several processes starting together do not race to create them.
+- The container image leaves out docling. Only the document-ingestion code imports it; the API and workers do not. The existing requirements files are untouched and still used for local development; `container.txt` repeats the packages with pins, so it must be refreshed when the development packages change.
+- The employees database is read when the SQL tool module is imported, so it is mounted into the API and worker containers (read-only; its journal mode is the standard one, which works on a read-only mount).
+- The Chroma index (a Git LFS file) is copied once from the repository into a Docker volume by the `init` job, so the stack never writes to the repository's tracked files. The copy is a snapshot; to refresh it, run `down` and remove the `adaptiverag-scale_chroma` volume.
+- Settings come from `backend/.env`; the compose `environment` block overrides the service URLs and forces Azure-free retrieval (`RETRIEVAL_BACKEND=chroma`, `FOUNDRY_PROJECT_ENDPOINT` blank). Gemini calls are real and need a valid `GOOGLE_API_KEY`.
+- Workers get a 120 s stop grace period because a worker finishes the job in hand when told to stop. A hard kill still loses that job (Add-on A).
+- Postgres runs with `max_connections=200`: each API or worker process can hold up to 15 pooled connections for the app tables plus 15 for the checkpoints.
+- Only the API port (8000) is published. Redis, Postgres and the worker metrics ports are reachable only inside the compose network. The passwords in the file are for local demonstration.
+
+Known limits and gaps of this step:
+- The Streamlit frontend is not part of the stack and still calls the synchronous `POST /chat/{id}/query`, which runs the agent inside the API process. Questions asked through it never touch the queue or the workers. To use the scale profile it needs a small change (submit a job, then poll). Optional work.
+- The code-execution agent needs Azure Blob and is not available in the Azure-free stack.
+- Azure access later: a service principal can be added to `backend/.env` (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET`) with the two overrides in the compose file changed back; no code change. Managed identity is the production answer but only works on Azure compute, so it belongs to the optional Container Apps stage.
+- The first image build took about 4 minutes (the package install is the long part); later builds are cached.
+- Not done: TLS, secrets in a vault, Postgres and Redis replicas. These are covered in the architecture doc (Step 10).
+
 ## 5. Local environment notes
 
 - Start local Redis: `docker run -d --name redis-adaptive -p 6379:6379 redis:7`
 - Check it: `docker exec redis-adaptive redis-cli ping` (expect `PONG`)
 - Later start/stop: `docker start redis-adaptive` / `docker stop redis-adaptive`
 - Inside Docker Compose the Redis host is `redis`, not `localhost`; the compose file sets `REDIS_URL` itself.
+- Build the image: `docker build -f backend/Dockerfile -t adaptiverag-backend:scale .` (from the repository root).
+- Start the scale stack (stop any local API on port 8000 first): `docker compose -f docker-compose.scale.yml up -d --build --scale worker=3`
+- Status and logs: `docker compose -f docker-compose.scale.yml ps`, then `logs worker` or `logs init`.
+- First run only, create a login in the new Postgres: `docker compose -f docker-compose.scale.yml run --rm api python /srv/scripts/seed_admin_user.py`
+- Stop and keep the data: `docker compose -f docker-compose.scale.yml down`. Stop and delete all data (Postgres, Redis, Chroma copy): add `-v`.
 
 ## 6. Results table (filled in Step 9)
 
@@ -242,6 +274,46 @@ Phase 2, worker running, one real document question (Amazon revenue 2023):
 
 The API side showed `accepted` rising from 10 to 11 and `queue_depth` back at 0. Tokens for the same question across three real runs: 17,999, 21,640 and 23,912, always 7 model calls, so the 60,000 default is still about 2.5x to 3.3x a normal question.
 
+### Postgres and workers (real services, 1 Dec 2026, local processes)
+
+API and two workers run locally with `DATABASE_URL` pointing at a Postgres 16 container. One real question was saved in the app tables and as 5 checkpoints under its conversation id. Four different questions, each in its own new conversation, were submitted at once through the queue:
+
+| Measure | Value |
+|---|---|
+| Jobs handled | 4 of 4 succeeded, 2 on each worker |
+| Wall-clock time for all four | 45.6 s |
+| Sum of the four job times | 122.9 s |
+
+All four were routed to web search, so their token counts (515 to 607) show only the Gemini router call; Foundry web-search tokens are not counted (known gap from Step 5). The Streamlit frontend was tried first and did not use the workers (it calls the synchronous endpoint).
+
+### Container image (6 Dec 2026)
+
+| Measure | Value |
+|---|---|
+| Image size | 1.31 GB on disk (270 MB content) |
+| First build | about 249 s (package install 180 s); later builds cached |
+| Build context sent | 201 KB (`.env`, `.git`, the 300 MB employees database, Chroma and SQLite files stay out) |
+| docling present | No (`import docling` fails, as intended) |
+| App and worker modules import | Yes |
+| `/health` and `/readiness` in the container | both answered |
+
+### Compose stack with three workers (real services, 9 Dec 2026)
+
+Redis, Postgres, init job, API and three workers in containers; no Azure sign-in; Chroma retrieval and DuckDuckGo web search. Four different questions submitted at once, each in its own new conversation:
+
+| Question type | Seconds | Model calls | Tokens | Worker |
+|---|---|---|---|---|
+| Web search | 8.3 | 2 | 1,638 | 2 |
+| Web search | 22.4 | 4 | 5,758 | 3 |
+| Web search | 16.4 | 2 | 1,644 | 2 |
+| Document question (Amazon revenue 2023, Chroma) | 30.5 | 7 | 25,653 | 1 |
+
+Wall-clock time for all four: 31.1 s; sum of the four job times: 77.6 s. All three workers took jobs.
+
+Redis restart check: workers stopped, four jobs submitted, queue depth 4. Redis restarted. Queue depth still 4. Workers started and ran all four jobs (queue depth 0; 8 jobs in total logged). Two of the four re-run jobs used 0 tokens, so the Redis LLM cache also survived the restart (AOF persistence). The re-run of the Amazon question used 23,382 tokens against 25,653 the first time, so it was only partly served from the cache. Postgres held 16 messages and 8 conversation threads, as expected for 8 jobs on a fresh database.
+
+Not tested: a worker killed with a job in hand (that job is lost; Add-on A), or Redis restarted while the API is in use (the API returns 503 "Queue unavailable" until Redis is back).
+
 ## 7. Change log
 
 | Date | Change |
@@ -264,3 +336,6 @@ The API side showed `accepted` rising from 10 to 11 and `queue_depth` back at 0.
 | 27 Nov 2026 | Step 7a done: `/metrics` on the API with queue depth and cache hits/misses read from Redis; suite 408 passed |
 | 27 Nov 2026 | Step 7b done: submit outcomes counted; worker records queue wait, duration, tokens, model calls, jobs in progress and outcome, and serves `/metrics` on port 9100; suite 422 passed; real check matches the unit tests (10 accepted and 5 rate-limited in a burst of 15; one real job: 23,912 tokens, 7 calls, 35.2 s). Step 7 complete |
 | 27 Nov 2026 | Add-on A (crash-safe queue with a visibility timeout) recorded as a planned step after Step 10, at the user's request |
+| 1 Dec 2026 | Step 8a done: `DATABASE_URL` selects SQLite (default) or Postgres for the app tables and LangGraph checkpoints; checkpoint tables created once by `init_db`; 10 new tests; real check on Postgres with two workers (4 of 4 jobs succeeded, 45.6 s against 122.9 s run one after another) |
+| 6 Dec 2026 | Step 8b done: lean backend image (no docling, pinned packages, non-root), `.dockerignore`; 1.31 GB; app starts in the container and answers `/health` and `/readiness` |
+| 9 Dec 2026 | Step 8c done: `docker-compose.scale.yml` (Redis with AOF, Postgres, init job, API, workers); real check with three workers (31.1 s against 77.6 s) and a Redis restart with four jobs queued (queue and cache survived). Step 8 complete |

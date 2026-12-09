@@ -1,0 +1,131 @@
+# Scale profile: API + queue workers + Redis + Postgres, as separate containers.
+#
+# Run from the repository root:
+#   docker compose -f docker-compose.scale.yml up -d --build --scale worker=3
+#
+# This stack needs no Azure sign-in. Retrieval uses the Chroma index (copied once into a
+# Docker volume), web search uses DuckDuckGo, and the employees database is mounted
+# read-only. Gemini calls are real, so GOOGLE_API_KEY in backend/.env must be valid.
+# The code-execution agent needs Azure Blob and is not available here.
+#
+# Settings come from backend/.env first; the "environment" block below overrides the ones
+# that must differ inside containers (service URLs, Azure-free retrieval and web search).
+# The passwords below are for local demonstration only.
+
+name: adaptiverag-scale
+
+x-backend: &backend
+  image: adaptiverag-backend:scale
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  env_file:
+    - backend/.env
+  environment:
+    SCALING_ENABLED: "true"
+    REDIS_URL: redis://redis:6379/0
+    DATABASE_URL: postgresql+psycopg://adaptive:adaptive@postgres:5432/adaptiverag
+    RETRIEVAL_BACKEND: chroma          # use "azure" only with Azure credentials in the container
+    FOUNDRY_PROJECT_ENDPOINT: ""       # blank = DuckDuckGo web search
+    SCALING_WORKER_METRICS_PORT: "9100"
+
+services:
+  redis:
+    image: redis:7-alpine
+    # AOF keeps queued jobs across a Redis restart (fsync about once a second).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_USER: adaptive
+      POSTGRES_PASSWORD: adaptive
+      POSTGRES_DB: adaptiverag
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U adaptive -d adaptiverag"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Runs once and exits: copies the Chroma index into its volume (first run only) and
+  # creates the database tables. The API and workers wait for it to finish.
+  init:
+    <<: *backend
+    command:
+      - sh
+      - -c
+      - |
+        if [ -z "$$(ls -A /srv/backend/storage/chroma_financial_db)" ]; then
+          cp -r /seed/chroma/. /srv/backend/storage/chroma_financial_db/ && echo "Chroma index copied"
+        else
+          echo "Chroma index already present"
+        fi
+        python -m app.db.init_db
+    volumes:
+      - chroma:/srv/backend/storage/chroma_financial_db
+      - ./backend/storage/chroma_financial_db:/seed/chroma:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma:/srv/backend/storage/chroma_financial_db
+      - media:/srv/backend/storage/media
+      - ./backend/storage/sqlite/employees_db-full-1.0.6.db:/srv/backend/storage/sqlite/employees_db-full-1.0.6.db:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readiness', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.scaling.worker"]
+    volumes:
+      - chroma:/srv/backend/storage/chroma_financial_db
+      - media:/srv/backend/storage/media
+      - ./backend/storage/sqlite/employees_db-full-1.0.6.db:/srv/backend/storage/sqlite/employees_db-full-1.0.6.db:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+    # A worker finishes the job in hand when told to stop; give it time to do so.
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9100/metrics', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 60s
+
+volumes:
+  redis-data:
+  pgdata:
+  chroma:
+  media:
